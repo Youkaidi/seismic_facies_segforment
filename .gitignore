@@ -1,10 +1,4 @@
-# IDE与系统文件
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
-
-# Python缓存与虚拟环境
+# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -12,29 +6,34 @@ __pycache__/
 .venv/
 venv/
 
-# 原始地震数据与大型中间文件
-data/*
-!data/README.md
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Raw seismic data and large derived arrays
 *.npy
 *.npz
 *.sgy
 *.segy
-*.zip
 *.vti
 *.sgems
 *.segms
+*.zip
+*.tar
+*.tar.gz
 
-# 模型权重与训练断点
-models/
-*.pth
+# Checkpoints and experiment outputs
 *.pt
+*.pth
 *.ckpt
-
-# 不参与论文评价的替换实验目录
-Result2/test1_replace/
-Result2/test2_replace/
-
-# 日志和临时文件
+outputs/
+result/
+results/
+runs/
 *.log
-tmp/
-temp/
+
+# Keep only versioned metadata in data/
+data/f3_model/
+data/Parihaka/splits/

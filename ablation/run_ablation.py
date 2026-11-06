@@ -15,15 +15,18 @@ import torch.nn as nn
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
+from ablation.aaf_loss import MultiscaleAffinityLoss
 from ablation.losses import ExponentialLogarithmicLoss, vtpm_alignment_loss
 from ablation.model import UNet
 
 
 VARIANTS = {
-    "baseline": {"use_ell": False, "use_vtpm": False, "label": "CE"},
-    "ell": {"use_ell": True, "use_vtpm": False, "label": "ELL"},
-    "vtpm": {"use_ell": False, "use_vtpm": True, "label": "CE+VTPM"},
-    "full": {"use_ell": True, "use_vtpm": True, "label": "ELL+VTPM"},
+    "baseline": {"use_ell": False, "use_vtpm": False, "use_aaf": False, "label": "CE"},
+    "ell": {"use_ell": True, "use_vtpm": False, "use_aaf": False, "label": "ELL"},
+    "ell_aaf": {"use_ell": True, "use_vtpm": False, "use_aaf": True, "label": "ELL+AAF"},
+    "vtpm": {"use_ell": False, "use_vtpm": True, "use_aaf": False, "label": "CE+VTPM"},
+    "full": {"use_ell": True, "use_vtpm": True, "use_aaf": False, "label": "ELL+VTPM"},
+    "full_aaf": {"use_ell": True, "use_vtpm": True, "use_aaf": True, "label": "ELL+VTPM+AAF"},
 }
 
 PALETTE = np.asarray(
@@ -253,13 +256,16 @@ def train_epoch(
     ce_loss: nn.Module,
     use_ell: bool,
     use_vtpm: bool,
+    use_aaf: bool,
     lambda_vtpm: float,
+    lambda_aaf: float,
     vtpm_smoothing: float,
+    aaf_loss: MultiscaleAffinityLoss,
     device: torch.device,
     amp_enabled: bool,
 ) -> Dict[str, float]:
     model.train()
-    totals = {"total": 0.0, "primary": 0.0, "vtpm": 0.0}
+    totals = {"total": 0.0, "primary": 0.0, "vtpm": 0.0, "aaf": 0.0}
     sample_count = 0
     for inputs, target, _ in loader:
         inputs = inputs.to(device, non_blocking=True)
@@ -274,7 +280,11 @@ def train_epoch(
                 )
             else:
                 loss_vtpm = logits.new_zeros(())
-            loss = loss_main + lambda_vtpm * loss_vtpm
+            if use_aaf:
+                loss_aaf, _ = aaf_loss(logits, target)
+            else:
+                loss_aaf = logits.new_zeros(())
+            loss = loss_main + lambda_vtpm * loss_vtpm + lambda_aaf * loss_aaf
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
@@ -283,6 +293,7 @@ def train_epoch(
         totals["total"] += float(loss.detach()) * batch_size
         totals["primary"] += float(loss_main.detach()) * batch_size
         totals["vtpm"] += float(loss_vtpm.detach()) * batch_size
+        totals["aaf"] += float(loss_aaf.detach()) * batch_size
     return {name: value / sample_count for name, value in totals.items()}
 
 
@@ -294,8 +305,11 @@ def validate(
     ce_loss: nn.Module,
     use_ell: bool,
     use_vtpm: bool,
+    use_aaf: bool,
     lambda_vtpm: float,
+    lambda_aaf: float,
     vtpm_smoothing: float,
+    aaf_loss: MultiscaleAffinityLoss,
     num_classes: int,
     device: torch.device,
     amp_enabled: bool,
@@ -316,7 +330,11 @@ def validate(
                 )
             else:
                 loss_vtpm = logits.new_zeros(())
-            loss = loss_main + lambda_vtpm * loss_vtpm
+            if use_aaf:
+                loss_aaf, _ = aaf_loss(logits, target)
+            else:
+                loss_aaf = logits.new_zeros(())
+            loss = loss_main + lambda_vtpm * loss_vtpm + lambda_aaf * loss_aaf
         predictions = torch.argmax(logits, dim=1).cpu().numpy()
         targets = target.cpu().numpy()
         for prediction, label in zip(predictions, targets):
@@ -400,6 +418,12 @@ def train_variant(
         dice_gamma=args.ell_dice_gamma,
         cross_entropy_gamma=args.ell_ce_gamma,
     ).to(device)
+    aaf_loss = MultiscaleAffinityLoss(
+        radii=getattr(args, "aaf_radii", (1, 2, 3)),
+        margin=getattr(args, "aaf_margin", 3.0),
+        edge_weight=getattr(args, "aaf_edge_weight", 1.0),
+        nonedge_weight=getattr(args, "aaf_nonedge_weight", 1.0),
+    ).to(device)
     ce_loss = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -425,6 +449,7 @@ def train_variant(
     best_path = os.path.join(variant_directory, "best.pt")
     start_epoch = 0
     best_miou = -1.0
+    epochs_without_improvement = 0
     history = []
     if args.resume and os.path.isfile(last_path):
         checkpoint = load_checkpoint(last_path, device)
@@ -434,6 +459,9 @@ def train_variant(
         scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = int(checkpoint["epoch"]) + 1
         best_miou = float(checkpoint["best_miou"])
+        epochs_without_improvement = int(
+            checkpoint.get("epochs_without_improvement", 0)
+        )
         history = checkpoint.get("history", [])
 
     started = time.time()
@@ -447,8 +475,11 @@ def train_variant(
             ce_loss,
             bool(settings["use_ell"]),
             bool(settings["use_vtpm"]),
+            bool(settings.get("use_aaf", False)),
             args.lambda_vtpm,
+            getattr(args, "lambda_aaf", 0.0),
             args.vtpm_smoothing,
+            aaf_loss,
             device,
             amp_enabled,
         )
@@ -459,26 +490,33 @@ def train_variant(
             ce_loss,
             bool(settings["use_ell"]),
             bool(settings["use_vtpm"]),
+            bool(settings.get("use_aaf", False)),
             args.lambda_vtpm,
+            getattr(args, "lambda_aaf", 0.0),
             args.vtpm_smoothing,
+            aaf_loss,
             args.num_classes,
             device,
             amp_enabled,
         )
-        scheduler.step(train_metrics["total"])
+        scheduler.step(validation_loss)
         record = {
             "epoch": epoch + 1,
             "learning_rate": optimizer.param_groups[0]["lr"],
             "train_loss": train_metrics["total"],
             "train_primary_loss": train_metrics["primary"],
             "train_vtpm_loss": train_metrics["vtpm"],
+            "train_aaf_loss": train_metrics["aaf"],
             "validation_loss": validation_loss,
             "validation_miou": validation_metrics["mean_iou"],
             "validation_pa": validation_metrics["pixel_accuracy"],
         }
         history.append(record)
-        if validation_metrics["mean_iou"] > best_miou:
+        if validation_metrics["mean_iou"] > best_miou + getattr(
+            args, "early_stopping_min_delta", 0.0
+        ):
             best_miou = validation_metrics["mean_iou"]
+            epochs_without_improvement = 0
             torch.save(
                 {
                     "model": model.state_dict(),
@@ -489,6 +527,8 @@ def train_variant(
                 },
                 best_path,
             )
+        else:
+            epochs_without_improvement += 1
         torch.save(
             {
                 "model": model.state_dict(),
@@ -497,6 +537,7 @@ def train_variant(
                 "scaler": scaler.state_dict(),
                 "epoch": epoch,
                 "best_miou": best_miou,
+                "epochs_without_improvement": epochs_without_improvement,
                 "history": history,
             },
             last_path,
@@ -514,6 +555,17 @@ def train_variant(
             ),
             flush=True,
         )
+        if (
+            epoch + 1 >= getattr(args, "min_epochs", args.epochs)
+            and epochs_without_improvement
+            >= getattr(args, "early_stopping_patience", args.epochs + 1)
+        ):
+            print(
+                "[%s] Early stopping at epoch %d (best val_MIoU=%.4f)"
+                % (settings["label"], epoch + 1, best_miou),
+                flush=True,
+            )
+            break
 
     best_checkpoint = load_checkpoint(best_path, device)
     model.load_state_dict(best_checkpoint["model"])
@@ -523,11 +575,14 @@ def train_variant(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ELL/VTPM组件消融实验")
     parser.add_argument("--data-root", default="./data/f3_model")
-    parser.add_argument("--output-dir", default="./ablation/outputs")
+    parser.add_argument("--output-dir", default="./result_F3/f3_ablation")
     parser.add_argument(
         "--variants", nargs="+", choices=list(VARIANTS), default=list(VARIANTS)
     )
     parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--min-epochs", type=int, default=45)
+    parser.add_argument("--early-stopping-patience", type=int, default=10)
+    parser.add_argument("--early-stopping-min-delta", type=float, default=1e-4)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -538,7 +593,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--validation-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--lambda-vtpm", type=float, default=0.1)
+    parser.add_argument("--lambda-aaf", type=float, default=0.01)
     parser.add_argument("--vtpm-smoothing", type=float, default=1e-6)
+    parser.add_argument("--aaf-radii", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--aaf-margin", type=float, default=3.0)
+    parser.add_argument("--aaf-edge-weight", type=float, default=0.25)
+    parser.add_argument("--aaf-nonedge-weight", type=float, default=1.0)
     parser.add_argument("--ell-dice-weight", type=float, default=0.8)
     parser.add_argument("--ell-ce-weight", type=float, default=0.2)
     parser.add_argument("--ell-dice-gamma", type=float, default=0.3)
@@ -704,6 +764,7 @@ def main() -> None:
                 "loss": VARIANTS[variant_name]["label"],
                 "use_ell": VARIANTS[variant_name]["use_ell"],
                 "use_vtpm": VARIANTS[variant_name]["use_vtpm"],
+                "use_aaf": VARIANTS[variant_name]["use_aaf"],
                 "dataset": dataset_name,
             }
             row.update(metrics)

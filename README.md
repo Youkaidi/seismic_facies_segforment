@@ -1,53 +1,125 @@
-# MC-Net地震相分割
+# MC-Net for seismic facies segmentation
 
-本项目实现融合指数对数损失（ELL）与垂向转移概率矩阵（VTPM）约束的地震相
-分割方法，用于缓解类别不平衡并提高预测结果的垂向层序合理性。
+Minimal, reproducible PyTorch code for MC-Net on the Netherlands F3 and
+Parihaka seismic facies datasets. MC-Net combines a 2-D U-Net with an
+exponential logarithmic loss (ELL) and a differentiable vertical transition
+probability matrix (VTPM) constraint.
 
-## 项目结构
+The repository intentionally contains only source code, split metadata and
+tests. Raw seismic volumes, labels, checkpoints and experiment outputs are not
+redistributed because the arrays are several gigabytes and some exceed
+GitHub's per-file limit. Obtain the datasets from their original providers and
+place them as described in [`data/README.md`](data/README.md).
 
-- `model/`：U-Net及相关模型、损失函数；
-- `data_process/`：F3数据读取与预处理；
-- `evaluation/`：分割指标、地质合理性指标和Result2 PNG批量评估；
-- `ablation/`：ELL/VTPM的2×2组件消融训练、测试与报告；
-- `Result2/`：DGCNN、SegFormer、U-Net、Baseline和MC-Net的典型剖面结果；
-- `result/`：已有评价结果和可视化。
+## Contents
 
-## 环境安装
+```text
+ablation/
+  model.py             # compact 2-D U-Net
+  losses.py            # ELL and differentiable VTPM loss
+  run_ablation.py      # F3 training/evaluation and component ablations
+data/
+  README.md            # download links, layouts and expected shapes
+  Parihaka/
+    split_metadata.json
+data_process/
+  split_parihaka.py    # spatial train/validation/test split from SEG-Y
+evaluation/
+  segmentation_metrics.py
+  geological_metrics.py
+  evaluate_geological_metrics.py
+experiments/
+  train_parihaka_mcnet.py
+```
 
-建议使用Python 3.8或更高版本，并根据本机CUDA版本安装对应的PyTorch：
+## Installation
 
-```powershell
+Python 3.9 or newer is recommended. Install a PyTorch build matching your CUDA
+runtime first, then install the remaining requirements:
+
+```bash
 pip install -r requirements.txt
 ```
 
-## 数据准备
+## Data preparation
 
-受GitHub单文件大小限制，原始F3、Parihaka数据和模型权重不包含在仓库中。将F3
-数组放入`data/f3_model/`，目录和数组形状见[data/README.md](data/README.md)。
+### Netherlands F3
 
-## 结果评价
+Download the benchmark arrays from the
+[official facies classification benchmark](https://github.com/yalaudah/facies_classification_benchmark)
+(the repository links to Zenodo record `3755060`). Put the six `.npy` files in
+`data/f3_model/` using the names and shapes listed in
+[`data/README.md`](data/README.md).
 
-重新评价`Result2`中的PNG结果：
+### Parihaka
 
-```powershell
-python -m evaluation.evaluate_result2_png
+Place `parihaka_seismic.sgy` and `parihaka_labels.sgy` in `data/Parihaka/`,
+then create spatially independent splits with buffer zones:
+
+```bash
+python -m data_process.split_parihaka
 ```
 
-输出位于`Result2/evaluation/`，包括逐剖面、分测试区和总体指标。
+The split geometry and training-set normalization statistics are recorded in
+[`data/Parihaka/split_metadata.json`](data/Parihaka/split_metadata.json).
 
-## ELL/VTPM组件消融
+## Training
 
-四组配置分别为CE、ELL、CE+VTPM和ELL+VTPM：
+Run the F3 component study (CE, ELL, CE+VTPM and full MC-Net):
 
-```powershell
-python -m ablation.run_ablation --resume
+```bash
+python -m ablation.run_ablation \
+  --data-root data/f3_model \
+  --variants baseline ell vtpm full \
+  --epochs 60
 ```
 
-实验设计、参数和输出说明见[ablation/README.md](ablation/README.md)，已有实验报告见
-[ablation/outputs/ablation_report.md](ablation/outputs/ablation_report.md)。
+Train and evaluate MC-Net on Parihaka:
 
-## 说明
+```bash
+python -m experiments.train_parihaka_mcnet \
+  --data-root data/Parihaka/splits \
+  --output-dir outputs/parihaka_mcnet \
+  --epochs 60 --preload-data
+```
 
-仓库保留轻量级PNG、CSV和JSON结果，但忽略原始体数据、训练断点与权重。若需要
-复现论文数值，应保持训练/验证划分、随机种子、损失权重和数据预处理配置一致。
+Re-evaluate an existing best checkpoint:
+
+```bash
+python -m experiments.train_parihaka_mcnet \
+  --data-root data/Parihaka/splits \
+  --output-dir outputs/parihaka_mcnet \
+  --evaluate-only
+```
+
+## Metrics
+
+The code reports pixel accuracy, mean class accuracy, mean IoU and
+frequency-weighted IoU. Geological consistency is measured with the reverse
+vertical transition rate and the Frobenius/MSE distance between predicted and
+target VTPMs. Parihaka evaluation is reported at both model-input resolution
+and the restored native grid.
+
+Evaluate saved `.npy` section predictions independently:
+
+```bash
+python -m evaluation.evaluate_geological_metrics \
+  --prediction-dir path/to/predictions \
+  --label-volume path/to/test_labels.npy \
+  --output-dir outputs/metrics
+```
+
+## Tests
+
+```bash
+python -m unittest discover -v
+```
+
+## Data and citation notice
+
+This repository does not relicense or redistribute the F3 or Parihaka data.
+Follow the terms and citation instructions provided by the original dataset
+hosts. The F3 benchmark is described by Alaudah et al., *A Machine Learning
+Benchmark for Facies Classification*; the raw Parihaka-3D survey is distributed
+through the SEG/New Zealand open-data ecosystem.
 
