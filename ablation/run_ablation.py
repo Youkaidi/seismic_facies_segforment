@@ -1,4 +1,4 @@
-"""训练并评估ELL/VTPM的2×2组件消融实验。"""
+"""Legacy F3 ELL/VTPM experiments. For manuscript MC-Net, use experiments.train_mcnet_revision."""
 
 import argparse
 import csv
@@ -20,6 +20,7 @@ from ablation.losses import ExponentialLogarithmicLoss, vtpm_alignment_loss
 from ablation.model import UNet
 
 
+# Historical names are retained for existing runs. Manuscript MC-Net uses experiments.train_mcnet_revision.
 VARIANTS = {
     "baseline": {"use_ell": False, "use_vtpm": False, "use_aaf": False, "label": "CE"},
     "ell": {"use_ell": True, "use_vtpm": False, "use_aaf": False, "label": "ELL"},
@@ -573,7 +574,7 @@ def train_variant(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ELL/VTPM组件消融实验")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="./data/f3_model")
     parser.add_argument("--output-dir", default="./result_F3/f3_ablation")
     parser.add_argument(

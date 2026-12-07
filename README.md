@@ -1,113 +1,51 @@
 # MC-Net for seismic facies segmentation
 
-Minimal, reproducible PyTorch code for MC-Net on the Netherlands F3 and
-Parihaka seismic facies datasets. MC-Net combines a 2-D U-Net with an
-exponential logarithmic loss (ELL) and a differentiable vertical transition
-probability matrix (VTPM) constraint.
+The MC-Net implementation for the Netherlands F3 and Parihaka datasets uses a
+2D U-Net with pixel-wise cross-entropy, a vertical transition probability
+matrix (VTPM) loss, and an adaptive vertical affinity field (AVAF) loss. Use
+[`experiments.train_mcnet_revision`](experiments/train_mcnet_revision.py) for
+MC-Net and its ablations.
 
-The repository intentionally contains only source code, split metadata and
-tests. Raw seismic volumes, labels, checkpoints and experiment outputs are not
-redistributed because the arrays are several gigabytes and some exceed
-GitHub's per-file limit. Obtain the datasets from their original providers and
-place them as described in [`data/README.md`](data/README.md).
+## Installation and data
 
-## Contents
-
-```text
-ablation/
-  model.py             # compact 2-D U-Net
-  losses.py            # ELL and differentiable VTPM loss
-  run_ablation.py      # F3 training/evaluation and component ablations
-data/
-  README.md            # download links, layouts and expected shapes
-  Parihaka/
-    split_metadata.json
-data_process/
-  split_parihaka.py    # spatial train/validation/test split from SEG-Y
-evaluation/
-  segmentation_metrics.py
-  geological_metrics.py
-  evaluate_geological_metrics.py
-experiments/
-  train_parihaka_mcnet.py
-```
-
-## Installation
-
-Python 3.9 or newer is recommended. Install a PyTorch build matching your CUDA
-runtime first, then install the remaining requirements:
+Use Python 3.10 or newer to install the dependencies listed in
+[`requirements.txt`](requirements.txt), with a PyTorch build appropriate for
+your device.
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Data preparation
+Follow the download, preprocessing, and array layout instructions in
+[`data/README.md`](data/README.md). Parihaka split metadata records the spatial
+splits, buffer zones, and training-set normalization statistics. Obtain the
+raw data from the original providers under their respective terms.
 
-### Netherlands F3
-
-Download the benchmark arrays from the
-[official facies classification benchmark](https://github.com/yalaudah/facies_classification_benchmark)
-(the repository links to Zenodo record `3755060`). Put the six `.npy` files in
-`data/f3_model/` using the names and shapes listed in
-[`data/README.md`](data/README.md).
-
-### Parihaka
-
-Place `parihaka_seismic.sgy` and `parihaka_labels.sgy` in `data/Parihaka/`,
-then create spatially independent splits with buffer zones:
+## Train and evaluate
 
 ```bash
-python -m data_process.split_parihaka
+python -m experiments.train_mcnet_revision --dataset f3 --data-root data/f3_model --output-dir outputs/f3_2026 --seed 2026
+python -m experiments.train_mcnet_revision --dataset parihaka --data-root data/Parihaka/splits --output-dir outputs/parihaka_2026 --seed 2026
 ```
 
-The split geometry and training-set normalization statistics are recorded in
-[`data/Parihaka/split_metadata.json`](data/Parihaka/split_metadata.json).
+| Variant | Pixel-wise cross-entropy | VTPM | AVAF |
+| --- | --- | --- | --- |
+| `baseline` | Yes | | |
+| `vtpm` | Yes | Yes | |
+| `avaf` | Yes | | Yes |
+| `full` | Yes | Yes | Yes |
 
-## Training
+The commands run all four variants by default. Add `--variants full` to train
+the complete MC-Net only. Use a fresh output directory for each run. The
+runner records the seed, split indices, and objective for each variant and
+exports checkpoints, predictions, and test metrics (PA, MCA, FWIoU, SAS, and
+TVS). See the [training and evaluation protocol](experiments/MCNET_REVISION.md)
+for preprocessing and evaluation details.
 
-Run the F3 component study (CE, ELL, CE+VTPM and full MC-Net):
-
-```bash
-python -m ablation.run_ablation \
-  --data-root data/f3_model \
-  --variants baseline ell vtpm full \
-  --epochs 60
-```
-
-Train and evaluate MC-Net on Parihaka:
-
-```bash
-python -m experiments.train_parihaka_mcnet \
-  --data-root data/Parihaka/splits \
-  --output-dir outputs/parihaka_mcnet \
-  --epochs 60 --preload-data
-```
-
-Re-evaluate an existing best checkpoint:
-
-```bash
-python -m experiments.train_parihaka_mcnet \
-  --data-root data/Parihaka/splits \
-  --output-dir outputs/parihaka_mcnet \
-  --evaluate-only
-```
-
-## Metrics
-
-The code reports pixel accuracy, mean class accuracy, mean IoU and
-frequency-weighted IoU. Geological consistency is measured with the reverse
-vertical transition rate and the Frobenius/MSE distance between predicted and
-target VTPMs. Parihaka evaluation is reported at both model-input resolution
-and the restored native grid.
-
-Evaluate saved `.npy` section predictions independently:
-
-```bash
-python -m evaluation.evaluate_geological_metrics \
-  --prediction-dir path/to/predictions \
-  --label-volume path/to/test_labels.npy \
-  --output-dir outputs/metrics
-```
+The scripts [`ablation.run_ablation`](ablation/run_ablation.py) and
+[`experiments.train_parihaka_mcnet`](experiments/train_parihaka_mcnet.py)
+are retained for historical ELL experiments. The older F3 script's `full`
+setting maps to ELL + VTPM with the affinity module disabled.
 
 ## Tests
 
@@ -120,6 +58,5 @@ python -m unittest discover -v
 This repository does not relicense or redistribute the F3 or Parihaka data.
 Follow the terms and citation instructions provided by the original dataset
 hosts. The F3 benchmark is described by Alaudah et al., *A Machine Learning
-Benchmark for Facies Classification*; the raw Parihaka-3D survey is distributed
+Benchmark for Facies Classification*. The raw Parihaka-3D survey is distributed
 through the SEG/New Zealand open-data ecosystem.
-

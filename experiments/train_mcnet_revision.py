@@ -1,4 +1,4 @@
-"""Train the four reconstruction variants on the F3 or Parihaka arrays."""
+"""Train the manuscript's MC-Net and its ablations on F3 or Parihaka."""
 
 import argparse
 import json

@@ -1,4 +1,4 @@
-# MC-Net revision implementation
+# MC-Net training and evaluation protocol
 
 This is a reconstruction from the manuscript equations for new revision experiments. It does not establish how the original tables were generated. Use `experiments.train_mcnet_revision` for all four variants. The historical training scripts have different objectives.
 

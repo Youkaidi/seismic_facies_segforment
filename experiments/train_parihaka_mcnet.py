@@ -1,4 +1,4 @@
-"""在空间独立的 Parihaka 划分上训练和评价 MC-Net。"""
+"""Legacy Parihaka ELL/VTPM experiments. For manuscript MC-Net, use experiments.train_mcnet_revision."""
 
 from __future__ import annotations
 
