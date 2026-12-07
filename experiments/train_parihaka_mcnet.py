@@ -25,6 +25,7 @@ from ablation.run_ablation import (
     F3SectionDataset,
     MetricAccumulator,
     PALETTE,
+    add_pair_loss_arguments,
     load_checkpoint,
     make_loader,
     train_variant,
@@ -72,7 +73,7 @@ class ParihakaSectionDataset(F3SectionDataset):
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="./data/Parihaka/splits")
-    parser.add_argument("--output-dir", default="./result/parihaka_mcnet")
+    parser.add_argument("--output-dir")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--eval-batch-size", type=int, default=1)
@@ -89,6 +90,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-classes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--lambda-vtpm", type=float, default=0.1)
+    parser.add_argument("--variant", choices=("full", "boundary_continuity"), default="full")
+    add_pair_loss_arguments(parser)
     parser.add_argument("--vtpm-smoothing", type=float, default=1e-6)
     parser.add_argument("--ell-dice-weight", type=float, default=0.8)
     parser.add_argument("--ell-ce-weight", type=float, default=0.2)
@@ -295,9 +298,21 @@ def per_class_metrics(accumulator: MetricAccumulator) -> list[dict]:
 def main() -> None:
     args = parse_args()
     data_root = Path(args.data_root).resolve()
-    output_dir = Path(args.output_dir).resolve()
+    default_output = (
+        "./result/parihaka_mcnet_boundary_continuity"
+        if args.variant == "boundary_continuity"
+        else "./result/parihaka_mcnet"
+    )
+    output_dir = Path(args.output_dir or default_output).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir = str(output_dir)
+    configuration_path = output_dir / "configuration.json"
+    previous_configuration = None
+    if configuration_path.is_file():
+        with configuration_path.open("r", encoding="utf-8") as handle:
+            previous_configuration = json.load(handle)
+        if previous_configuration.get("variant", "full") != args.variant:
+            raise ValueError("Use the original --variant or choose a different --output-dir")
     metadata = read_metadata(data_root)
     device = resolve_device(args.device)
     datasets = build_datasets(args, metadata)
@@ -306,7 +321,11 @@ def main() -> None:
     configuration = vars(args).copy()
     configuration.update(
         {
-            "model": "MC-Net (U-Net + ELL + differentiable VTPM)",
+            "model": (
+                "MC-Net (U-Net + ELL + boundary and continuity losses)"
+                if args.variant == "boundary_continuity"
+                else "MC-Net (U-Net + ELL + differentiable VTPM)"
+            ),
             "device_resolved": str(device),
             "torch_version": torch.__version__,
             "cuda_version": torch.version.cuda,
@@ -321,11 +340,9 @@ def main() -> None:
             },
         }
     )
-    configuration_path = output_dir / "configuration.json"
-    if args.evaluate_only and configuration_path.is_file():
+    if args.evaluate_only and previous_configuration is not None:
         # 仅重算指标时保留原始训练配置，避免把评价命令误记成训练命令。
-        with configuration_path.open("r", encoding="utf-8") as handle:
-            configuration = json.load(handle)
+        configuration = previous_configuration
     else:
         with configuration_path.open("w", encoding="utf-8") as handle:
             json.dump(configuration, handle, ensure_ascii=False, indent=2)
@@ -343,7 +360,7 @@ def main() -> None:
     )
 
     if args.evaluate_only:
-        checkpoint_path = output_dir / "full" / "best.pt"
+        checkpoint_path = output_dir / args.variant / "best.pt"
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"缺少最佳检查点：{checkpoint_path}")
         model = UNet(
@@ -352,7 +369,7 @@ def main() -> None:
             base_channels=args.base_channels,
         ).to(device)
         model.load_state_dict(load_checkpoint(str(checkpoint_path), device)["model"])
-        history_path = output_dir / "full" / "history.csv"
+        history_path = output_dir / args.variant / "history.csv"
         with history_path.open("r", encoding="utf-8-sig", newline="") as handle:
             history = list(csv.DictReader(handle))
         previous_summary_path = output_dir / "summary.json"
@@ -362,7 +379,7 @@ def main() -> None:
                 training_seconds = float(json.load(handle).get("training_seconds", 0.0))
     else:
         model, history, training_seconds = train_variant(
-            "full", args, datasets, class_weights, device
+            args.variant, args, datasets, class_weights, device
         )
     amp_enabled = args.amp and device.type == "cuda"
 

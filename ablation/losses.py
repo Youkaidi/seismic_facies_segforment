@@ -116,3 +116,32 @@ def vtpm_alignment_loss(
         "target_vtpm": target_vtpm.detach(),
         "vtpm_frobenius": torch.linalg.vector_norm(difference).detach(),
     }
+
+
+def _masked_pair_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    return values.masked_fill(~mask, 0.0).sum() / mask.sum().clamp_min(1)
+
+
+def boundary_continuity_loss(
+    logits: torch.Tensor, target: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Supervise ordered vertical boundaries and continuity inside labeled layers."""
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        log_probs = F.log_softmax(logits.float(), dim=1)
+        pixel_nll = -log_probs.gather(1, target.unsqueeze(1)).squeeze(1)
+        vertical_boundary = target[:, :-1, :] != target[:, 1:, :]
+        boundary = _masked_pair_mean(
+            pixel_nll[:, :-1, :] + pixel_nll[:, 1:, :], vertical_boundary
+        )
+
+        probs = log_probs.exp()
+        vertical_difference = (probs[:, :, :-1, :] - probs[:, :, 1:, :])
+        horizontal_difference = (probs[:, :, :, :-1] - probs[:, :, :, 1:])
+        vertical = _masked_pair_mean(
+            vertical_difference.square().sum(dim=1), ~vertical_boundary
+        )
+        horizontal = _masked_pair_mean(
+            horizontal_difference.square().sum(dim=1),
+            target[:, :, :-1] == target[:, :, 1:],
+        )
+    return boundary, (vertical + horizontal) / 2

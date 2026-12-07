@@ -16,7 +16,9 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 from ablation.aaf_loss import MultiscaleAffinityLoss
-from ablation.losses import ExponentialLogarithmicLoss, vtpm_alignment_loss
+from ablation.losses import (
+    ExponentialLogarithmicLoss, boundary_continuity_loss, vtpm_alignment_loss,
+)
 from ablation.model import UNet
 
 
@@ -28,7 +30,13 @@ VARIANTS = {
     "vtpm": {"use_ell": False, "use_vtpm": True, "use_aaf": False, "label": "CE+VTPM"},
     "full": {"use_ell": True, "use_vtpm": True, "use_aaf": False, "label": "ELL+VTPM"},
     "full_aaf": {"use_ell": True, "use_vtpm": True, "use_aaf": True, "label": "ELL+VTPM+AAF"},
+    "boundary_continuity": {
+        "use_ell": True, "use_vtpm": False, "use_aaf": False,
+        "label": "ELL+Boundary+Continuity",
+    },
 }
+
+DEFAULT_VARIANTS = tuple(name for name in VARIANTS if name != "boundary_continuity")
 
 PALETTE = np.asarray(
     [
@@ -264,9 +272,12 @@ def train_epoch(
     aaf_loss: MultiscaleAffinityLoss,
     device: torch.device,
     amp_enabled: bool,
+    pair_weights: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, float]:
     model.train()
     totals = {"total": 0.0, "primary": 0.0, "vtpm": 0.0, "aaf": 0.0}
+    if pair_weights is not None:
+        totals.update(boundary=0.0, continuity=0.0)
     sample_count = 0
     for inputs, target, _ in loader:
         inputs = inputs.to(device, non_blocking=True)
@@ -286,6 +297,9 @@ def train_epoch(
             else:
                 loss_aaf = logits.new_zeros(())
             loss = loss_main + lambda_vtpm * loss_vtpm + lambda_aaf * loss_aaf
+            if pair_weights is not None:
+                boundary, continuity = boundary_continuity_loss(logits, target)
+                loss = loss + pair_weights[0] * boundary + pair_weights[1] * continuity
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
@@ -295,6 +309,9 @@ def train_epoch(
         totals["primary"] += float(loss_main.detach()) * batch_size
         totals["vtpm"] += float(loss_vtpm.detach()) * batch_size
         totals["aaf"] += float(loss_aaf.detach()) * batch_size
+        if pair_weights is not None:
+            totals["boundary"] += float(boundary.detach()) * batch_size
+            totals["continuity"] += float(continuity.detach()) * batch_size
     return {name: value / sample_count for name, value in totals.items()}
 
 
@@ -314,6 +331,7 @@ def validate(
     num_classes: int,
     device: torch.device,
     amp_enabled: bool,
+    pair_weights: Optional[Tuple[float, float]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     model.eval()
     accumulator = MetricAccumulator(num_classes)
@@ -336,6 +354,9 @@ def validate(
             else:
                 loss_aaf = logits.new_zeros(())
             loss = loss_main + lambda_vtpm * loss_vtpm + lambda_aaf * loss_aaf
+            if pair_weights is not None:
+                boundary, continuity = boundary_continuity_loss(logits, target)
+                loss = loss + pair_weights[0] * boundary + pair_weights[1] * continuity
         predictions = torch.argmax(logits, dim=1).cpu().numpy()
         targets = target.cpu().numpy()
         for prediction, label in zip(predictions, targets):
@@ -406,6 +427,11 @@ def train_variant(
     device: torch.device,
 ) -> Tuple[nn.Module, List[Dict[str, object]], float]:
     settings = VARIANTS[variant_name]
+    pair_weights = None
+    if variant_name == "boundary_continuity":
+        pair_weights = (args.lambda_boundary, args.lambda_continuity)
+        if any(not np.isfinite(weight) or weight < 0 for weight in pair_weights):
+            raise ValueError("Boundary and continuity weights must be finite and nonnegative")
     set_random_seed(args.seed)
     model = UNet(
         in_channels=1,
@@ -483,6 +509,7 @@ def train_variant(
             aaf_loss,
             device,
             amp_enabled,
+            pair_weights=pair_weights,
         )
         validation_loss, validation_metrics = validate(
             model,
@@ -499,6 +526,7 @@ def train_variant(
             args.num_classes,
             device,
             amp_enabled,
+            pair_weights=pair_weights,
         )
         scheduler.step(validation_loss)
         record = {
@@ -512,6 +540,11 @@ def train_variant(
             "validation_miou": validation_metrics["mean_iou"],
             "validation_pa": validation_metrics["pixel_accuracy"],
         }
+        if pair_weights is not None:
+            record.update(
+                train_boundary_loss=train_metrics["boundary"],
+                train_continuity_loss=train_metrics["continuity"],
+            )
         history.append(record)
         if validation_metrics["mean_iou"] > best_miou + getattr(
             args, "early_stopping_min_delta", 0.0
@@ -573,12 +606,17 @@ def train_variant(
     return model, history, time.time() - started
 
 
+def add_pair_loss_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--lambda-boundary", type=float, default=0.05)
+    parser.add_argument("--lambda-continuity", type=float, default=0.15)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="./data/f3_model")
     parser.add_argument("--output-dir", default="./result_F3/f3_ablation")
     parser.add_argument(
-        "--variants", nargs="+", choices=list(VARIANTS), default=list(VARIANTS)
+        "--variants", nargs="+", choices=list(VARIANTS), default=list(DEFAULT_VARIANTS)
     )
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--min-epochs", type=int, default=45)
@@ -594,6 +632,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--validation-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--lambda-vtpm", type=float, default=0.1)
+    add_pair_loss_arguments(parser)
     parser.add_argument("--lambda-aaf", type=float, default=0.01)
     parser.add_argument("--vtpm-smoothing", type=float, default=1e-6)
     parser.add_argument("--aaf-radii", type=int, nargs="+", default=[1, 2, 3])

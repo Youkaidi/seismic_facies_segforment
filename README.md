@@ -47,6 +47,25 @@ The scripts [`ablation.run_ablation`](ablation/run_ablation.py) and
 are retained for historical ELL experiments. The older F3 script's `full`
 setting maps to ELL + VTPM with the affinity module disabled.
 
+## Boundary and layer continuity experiment
+
+The ELL runners also provide an opt-in `boundary_continuity` variant. It
+adds two separately normalized pixel-pair losses to ELL. At labeled vertical
+boundaries, it sums the negative log-probabilities of the true upper and lower
+classes. Within labeled layers, it penalizes squared differences between
+neighboring class probabilities, averaging the vertical and horizontal terms.
+Empty groups contribute zero. The starting weights are `--lambda-boundary 0.05`
+and `--lambda-continuity 0.15`. Set the latter to zero to evaluate boundary
+supervision alone.
+
+```bash
+python -m ablation.run_ablation --variants full boundary_continuity --output-dir outputs/f3_boundary
+python -m experiments.train_parihaka_mcnet --variant boundary_continuity --output-dir outputs/parihaka_boundary
+```
+
+Use the same variant and output directory when running Parihaka with
+`--evaluate-only`.
+
 ## Tests
 
 ```bash

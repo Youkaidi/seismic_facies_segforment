@@ -5,6 +5,7 @@ try:
 
     from ablation.losses import (
         ExponentialLogarithmicLoss,
+        boundary_continuity_loss,
         hard_transition_probability_matrix,
         vtpm_alignment_loss,
     )
@@ -14,6 +15,29 @@ except ImportError:
 
 @unittest.skipIf(torch is None, "当前环境没有安装PyTorch")
 class AblationLossTest(unittest.TestCase):
+    def test_boundary_loss_prefers_the_correct_order_in_both_directions(self):
+        target = torch.tensor([[[0, 1], [1, 0]]])
+        logits = torch.full((1, 2, 2, 2), -5.0)
+        logits.scatter_(1, target.unsqueeze(1), 5.0)
+        boundary, continuity = boundary_continuity_loss(logits, target)
+        reversed_boundary, _ = boundary_continuity_loss(logits.flip(2), target)
+        self.assertLess(float(boundary), 0.001)
+        self.assertGreater(float(reversed_boundary), 10)
+        self.assertEqual(float(continuity), 0)
+
+    def test_empty_boundary_is_finite_and_continuity_detects_an_island(self):
+        target = torch.zeros((1, 2, 3), dtype=torch.long)
+        logits = torch.zeros((1, 2, 2, 3))
+        logits[:, 0] = 5
+        _, smooth_continuity = boundary_continuity_loss(logits, target)
+        logits[:, 1, 0, 1] = 10
+        logits.requires_grad_(True)
+        boundary, continuity = boundary_continuity_loss(logits, target)
+        self.assertEqual(float(boundary), 0)
+        self.assertGreater(float(continuity), float(smooth_continuity))
+        (boundary + continuity).backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+
     def test_matching_vtpm_has_near_zero_loss_and_gradient(self):
         target = torch.tensor([[[0, 0], [1, 1], [2, 2]]])
         logits = torch.full((1, 3, 3, 2), -20.0)
